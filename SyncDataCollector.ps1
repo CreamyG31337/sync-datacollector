@@ -806,9 +806,14 @@ function Invoke-ConnectInteractiveAuth {
         '&state=' + [Uri]::EscapeDataString($state)
 
     $listeners = @()
-    $l4 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $RedirectPort)
-    $l4.Start()
-    $listeners += $l4
+    try {
+        $l4 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $RedirectPort)
+        $l4.Start()
+        $listeners += $l4
+    }
+    catch {
+        throw "Cannot listen on localhost:$RedirectPort for Trimble Connect sign-in (port in use): $($_.Exception.Message)"
+    }
     try {
         $l6 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::IPv6Loopback, $RedirectPort)
         $l6.Start()
@@ -825,9 +830,15 @@ function Invoke-ConnectInteractiveAuth {
         else {
             Start-Process $authUrl | Out-Null
         }
-        $deadline = (Get-Date).AddSeconds(180)
+        $deadline = (Get-Date).AddSeconds(120)
+        $lastSec = -1
         while ((Get-Date) -lt $deadline -and -not $code -and -not $errMsg) {
             if ($script:CancelRequested) { throw 'Trimble Connect sign-in cancelled.' }
+            $rem = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+            if ($rem -ne $lastSec -and $script:SetStatusText) {
+                $lastSec = $rem
+                & $script:SetStatusText ("Waiting for Trimble Connect sign-in in browser... ({0}s left - press Cancel to stop)" -f [Math]::Max(0, $rem))
+            }
             $accepted = $null
             foreach ($l in $listeners) {
                 if ($l.Pending()) { $accepted = $l.AcceptTcpClient(); break }
@@ -902,7 +913,7 @@ function Invoke-ConnectInteractiveAuth {
         code_challenge_method = 'S256'
     }
     try {
-        $tok = Invoke-RestMethod -Uri 'https://id.trimble.com/oauth/token' -Method Post `
+        $tok = Invoke-RestMethod -Uri 'https://id.trimble.com/oauth/token' -Method Post -TimeoutSec 30 `
             -ContentType 'application/x-www-form-urlencoded' -Headers @{ Accept = 'application/json' } -Body $tokenBody
     }
     catch {
@@ -937,7 +948,7 @@ function Invoke-ConnectRefreshToken {
         code_challenge_method = 'S256'
     }
     try {
-        $tok = Invoke-RestMethod -Uri 'https://id.trimble.com/oauth/token' -Method Post `
+        $tok = Invoke-RestMethod -Uri 'https://id.trimble.com/oauth/token' -Method Post -TimeoutSec 30 `
             -ContentType 'application/x-www-form-urlencoded' -Headers @{ Accept = 'application/json' } -Body $body
         $expSec = if ($tok.expires_in) { [int]$tok.expires_in } else { 3600 }
         $rec = [pscustomobject]@{
@@ -1009,7 +1020,7 @@ function Invoke-ConnectRest {
             $t
         }
         $headers = @{ Authorization = "Bearer $tok"; Accept = 'application/json' }
-        $params = @{ Uri = $uri; Method = $Method; Headers = $headers }
+        $params = @{ Uri = $uri; Method = $Method; Headers = $headers; TimeoutSec = 30 }
         if ($null -ne $BodyObj) {
             $json = $BodyObj | ConvertTo-Json -Depth 6 -Compress
             $params['ContentType'] = 'application/json; charset=utf-8'
@@ -1164,6 +1175,23 @@ function Get-ConnectInventory {
     return @{ Files = @($files); Dirs = @($dirs) }
 }
 
+# Wait on an async .NET Task without freezing the WinForms UI thread, and abort
+# promptly if the user presses Cancel (or closes the window).
+function Wait-ConnectTask {
+    param($Task, [System.Threading.CancellationTokenSource]$Cts, [string]$Label = 'Transfer')
+    while (-not $Task.IsCompleted) {
+        if ($script:CancelRequested) {
+            if ($Cts) { try { $Cts.Cancel() } catch {} }
+            throw "$Label cancelled."
+        }
+        if ($env:SDC_NOGUI -ne '1') {
+            try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    return $Task.GetAwaiter().GetResult()
+}
+
 function Copy-FileConnect {
     param($Ctx, [string]$SourceFile, [string]$DestPath, [bool]$Verify)
     Ensure-ConnectTypes
@@ -1187,30 +1215,37 @@ function Copy-FileConnect {
     # Stream raw bytes straight to the pre-signed URL with NO Authorization header.
     $http = New-Object System.Net.Http.HttpClient
     $http.Timeout = [TimeSpan]::FromMinutes(15)
+    $cts = New-Object System.Threading.CancellationTokenSource
     $fs = [System.IO.File]::OpenRead($SourceFile)
     try {
         $content = New-Object System.Net.Http.StreamContent($fs)
-        $resp = $http.PutAsync($putUrl, $content).GetAwaiter().GetResult()
+        $resp = Wait-ConnectTask ($http.PutAsync($putUrl, $content, $cts.Token)) $cts "Upload '$leaf'"
         if (-not $resp.IsSuccessStatusCode) {
-            $errBody = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $errBody = Wait-ConnectTask ($resp.Content.ReadAsStringAsync()) $cts "Upload '$leaf'"
             throw ("Pre-signed upload failed for '$leaf' (HTTP {0}): {1}" -f [int]$resp.StatusCode, $errBody)
         }
     }
     finally {
         $fs.Dispose()
+        $cts.Dispose()
         $http.Dispose()
     }
 
     # Wait for Connect to register the uploaded version.
     $status = ''
     for ($poll = 0; $poll -lt 5; $poll++) {
+        if ($script:CancelRequested) { throw "Upload '$leaf' cancelled." }
         $st = Invoke-ConnectRest $Ctx 'Get' ("files/fs/upload?uploadId=$([Uri]::EscapeDataString($uploadId))&wait=true")
         $status = ([string]$st.status).ToUpperInvariant()
         if ($status -in @('DONE', 'AVAILABLE', 'COMPLETED', 'UPLOADED')) { break }
         if ($status -in @('FAILED', 'EXPIRED', 'ERROR')) {
             throw ("Trimble Connect upload $status for '$leaf': $($st.errorReason)")
         }
-        Start-Sleep -Seconds 2
+        for ($s = 0; $s -lt 20; $s++) {
+            if ($script:CancelRequested) { throw "Upload '$leaf' cancelled." }
+            if ($env:SDC_NOGUI -ne '1') { try { [System.Windows.Forms.Application]::DoEvents() } catch {} }
+            Start-Sleep -Milliseconds 100
+        }
     }
     if ($status -and $status -notin @('DONE', 'AVAILABLE', 'COMPLETED', 'UPLOADED')) {
         throw "Trimble Connect upload did not finish for '$leaf' (status: $status)."
@@ -1240,20 +1275,28 @@ function Copy-FileConnectDownload {
 
     $http = New-Object System.Net.Http.HttpClient
     $http.Timeout = [TimeSpan]::FromMinutes(15)
+    $cts = New-Object System.Threading.CancellationTokenSource
     try {
-        $resp = $http.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $resp = Wait-ConnectTask ($http.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token)) $cts 'Download'
         if (-not $resp.IsSuccessStatusCode) {
             throw ("Download failed (HTTP {0})." -f [int]$resp.StatusCode)
         }
-        $inStream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $inStream = Wait-ConnectTask ($resp.Content.ReadAsStreamAsync()) $cts 'Download'
         $outStream = [System.IO.File]::Create($tmpPath)
-        try { $inStream.CopyTo($outStream) }
+        try { [void](Wait-ConnectTask ($inStream.CopyToAsync($outStream, 81920, $cts.Token)) $cts 'Download') }
         finally {
             $outStream.Dispose()
             $inStream.Dispose()
         }
     }
-    finally { $http.Dispose() }
+    catch {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+    finally {
+        $cts.Dispose()
+        $http.Dispose()
+    }
 
     if ($Verify -and $SrcLen -ge 0) {
         $dstLen = [long](Get-Item -LiteralPath $tmpPath).Length
@@ -1595,6 +1638,15 @@ function Get-MtpDevices {
 # an MTP hardware serial. A volume with no serial is skipped: nothing to lock to.
 function Get-VolumeDevices {
     $out = @()
+    # Fast in-memory check before paying for a WMI query every 4 seconds on the UI thread.
+    $hasRemovable = $false
+    try {
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+            if ($d.DriveType -eq [System.IO.DriveType]::Removable) { $hasRemovable = $true; break }
+        }
+    }
+    catch { $hasRemovable = $true }
+    if (-not $hasRemovable) { return $out }
     $vols = @()
     try { $vols = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType = 2' -ErrorAction Stop) }
     catch { return $out }
@@ -3955,8 +4007,15 @@ function Invoke-CollectorSync {
         }
         catch {
             $failed++
-            $legErrors += ("{0}: {1}" -f $leg.Key, $_.Exception.Message)
-            & $OnLog ("$($leg.Key) leg FAILED :: $($_.Exception.Message)") 'ERROR'
+            $errText = $_.Exception.Message
+            $legErrors += ("{0}: {1}" -f $leg.Key, $errText)
+            & $OnLog ("$($leg.Key) leg FAILED :: $errText") 'ERROR'
+            # If Connect sign-in failed/timed out or the user cancelled, do not open
+            # a second browser login tab for the next leg.
+            if ($script:CancelRequested -or $errText -match 'Trimble Connect sign-in|Timed out waiting for Trimble Connect|Trimble token exchange|Cannot listen on localhost:') {
+                & $OnLog 'Stopping remaining legs.' 'WARN'
+                break
+            }
             & $OnLog 'Carrying on with the next leg.' 'WARN'
         }
     }
@@ -4951,11 +5010,16 @@ $script:CurrentProject   = $null
 $script:CurrentCollector = $null
 $script:LastSeenSerials  = ''
 $script:Loading          = $false
+$script:PollingDevices   = $false
 # Which collector the user chose at Detect, when more than one is connected.
 # Held by serial rather than by object so it survives a config reload, and
 # remembered across runs so a desk with a controller and the stick permanently
-# plugged in does not need a Detect click on every launch.
-$script:PinnedSerial     = [string](Get-Pref 'PinnedCollector' '')
+# plugged in does not need a Detect click on every launch. Never stores a cloud
+# ('connect') target: a real plugged-in collector always wins over cloud by default.
+$script:PinnedSerial          = [string](Get-Pref 'PinnedCollector' '')
+# Session-only override when the user explicitly picks a cloud target via Detect
+# while a physical collector is plugged in. Cleared whenever physical devices change.
+$script:ConnectOverrideSerial = ''
 # Has a Check been run that still describes what a Sync would do? Starts false, so
 # a fresh launch always compares before it is allowed to write.
 $script:CheckedOk        = $false
@@ -4997,9 +5061,30 @@ $lblCollectorCap.Text = 'Collector:'; $lblCollectorCap.Location = '15,52'; $lblC
 $form.Controls.Add($lblCollectorCap)
 
 $lblCollector = New-Object System.Windows.Forms.Label
-$lblCollector.Location = '75,52'; $lblCollector.Size = '530,20'; $lblCollector.Anchor = 'Top,Left,Right'
+$lblCollector.Location = '75,52'; $lblCollector.Size = '422,20'; $lblCollector.Anchor = 'Top,Left,Right'
+$lblCollector.AutoEllipsis = $true
 $lblCollector.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
 $form.Controls.Add($lblCollector)
+
+# Visual target badge right beside Detect so cloud vs handheld vs USB stick is
+# unmistakable at a glance before pressing Check or Sync.
+$pnlTargetBadge = New-Object System.Windows.Forms.Panel
+$pnlTargetBadge.Location = '505,48'; $pnlTargetBadge.Size = '112,26'; $pnlTargetBadge.Anchor = 'Top,Right'
+$pnlTargetBadge.BorderStyle = 'FixedSingle'
+$pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(242, 242, 242)
+$form.Controls.Add($pnlTargetBadge)
+
+$picTarget = New-Object System.Windows.Forms.PictureBox
+$picTarget.Location = '4,1'; $picTarget.Size = '22,22'; $picTarget.SizeMode = 'CenterImage'
+$picTarget.BackColor = [System.Drawing.Color]::Transparent
+$pnlTargetBadge.Controls.Add($picTarget)
+
+$lblTargetKind = New-Object System.Windows.Forms.Label
+$lblTargetKind.Location = '28,1'; $lblTargetKind.Size = '80,22'; $lblTargetKind.TextAlign = 'MiddleLeft'
+$lblTargetKind.Font = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
+$lblTargetKind.ForeColor = 'DimGray'
+$lblTargetKind.Text = 'None'
+$pnlTargetBadge.Controls.Add($lblTargetKind)
 
 $btnDetect = New-Object System.Windows.Forms.Button
 $btnDetect.Text = 'Detect'; $btnDetect.Location = '625,48'; $btnDetect.Size = '85,26'; $btnDetect.Anchor = 'Top,Right'
@@ -5155,6 +5240,11 @@ $form.Controls.Add($progress)
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = 'Ready.'; $lblStatus.Location = '15,559'; $lblStatus.Size = '785,20'; $lblStatus.Anchor = 'Top,Left,Right'
 $form.Controls.Add($lblStatus)
+$script:SetStatusText = {
+    param([string]$Text)
+    $lblStatus.Text = $Text
+    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+}
 
 # ---- Results: compare grid + log -----------------------------------------
 # Two views of the same run. The grid answers "what is about to happen"; the log
@@ -5831,16 +5921,149 @@ function Commit-UiToCollector {
     $c.exportCollision  = [string]$cboExportCollision.SelectedItem
 }
 
+# Draw a crisp 20x20 vector icon for the active sync target type (pure GDI+, no
+# external image files so the single-script USB stick kit stays self-contained).
+$script:TargetIconCache = @{}
+function Get-TargetIcon {
+    param([string]$Kind)
+    if ($script:TargetIconCache.ContainsKey($Kind)) { return $script:TargetIconCache[$Kind] }
+    $bmp = New-Object System.Drawing.Bitmap(20, 20)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear([System.Drawing.Color]::Transparent)
+        switch ($Kind) {
+            'connect' {
+                # Blue cloud silhouette
+                $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 99, 163))
+                try {
+                    $g.FillEllipse($br, 2, 8, 7, 7)
+                    $g.FillEllipse($br, 6, 4, 9, 9)
+                    $g.FillEllipse($br, 11, 7, 7, 8)
+                    $g.FillRectangle($br, 5, 11, 10, 4)
+                } finally { $br.Dispose() }
+            }
+            'mtp' {
+                # Green handheld data collector (body + screen + keypad dots)
+                $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 110, 0))
+                $scr = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(225, 245, 225))
+                try {
+                    $g.FillRectangle($br, 5, 1, 10, 18)
+                    $g.FillRectangle($scr, 7, 3, 6, 7)
+                    foreach ($ky in @(12, 15)) {
+                        foreach ($kx in @(7, 10, 13)) { $g.FillRectangle($scr, $kx - 1, $ky, 2, 2) }
+                    }
+                } finally { $br.Dispose(); $scr.Dispose() }
+            }
+            'usb' {
+                # Teal USB flash drive (metal plug + body)
+                $plug = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(110, 120, 125))
+                $body = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 107, 118))
+                try {
+                    $g.FillRectangle($plug, 7, 1, 6, 5)
+                    $g.FillRectangle($body, 5, 6, 10, 12)
+                    $g.FillRectangle($plug, 8, 9, 4, 2)
+                } finally { $plug.Dispose(); $body.Dispose() }
+            }
+            'tablet' {
+                # Green landscape tablet
+                $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 110, 0))
+                $scr = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(225, 245, 225))
+                try {
+                    $g.FillRectangle($br, 1, 4, 18, 12)
+                    $g.FillRectangle($scr, 3, 6, 14, 8)
+                } finally { $br.Dispose(); $scr.Dispose() }
+            }
+            'warn' {
+                # Amber warning triangle
+                $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(180, 90, 0))
+                $wh = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+                try {
+                    $pts = [System.Drawing.Point[]]@(
+                        (New-Object System.Drawing.Point(10, 2)),
+                        (New-Object System.Drawing.Point(18, 17)),
+                        (New-Object System.Drawing.Point(2, 17))
+                    )
+                    $g.FillPolygon($br, $pts)
+                    $g.FillRectangle($wh, 9, 7, 2, 5)
+                    $g.FillRectangle($wh, 9, 13, 2, 2)
+                } finally { $br.Dispose(); $wh.Dispose() }
+            }
+            default {
+                # Grey unplugged / none circle-slash
+                $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(120, 120, 120), 2)
+                try {
+                    $g.DrawEllipse($pen, 3, 3, 14, 14)
+                    $g.DrawLine($pen, 5, 15, 15, 5)
+                } finally { $pen.Dispose() }
+            }
+        }
+    }
+    finally { $g.Dispose() }
+    $script:TargetIconCache[$Kind] = $bmp
+    return $bmp
+}
+
+function Set-TargetBadge {
+    param([string]$Kind, [string]$Text = '', [string]$TipText = '')
+    $picTarget.Image = Get-TargetIcon $Kind
+    switch ($Kind) {
+        'connect' {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'Cloud' })
+            $lblTargetKind.ForeColor = [System.Drawing.Color]::FromArgb(0, 99, 163)
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(232, 243, 252)
+        }
+        'mtp' {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'Collector' })
+            $lblTargetKind.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 0)
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(235, 247, 235)
+        }
+        'usb' {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'USB Stick' })
+            $lblTargetKind.ForeColor = [System.Drawing.Color]::FromArgb(0, 107, 118)
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(234, 246, 247)
+        }
+        'tablet' {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'Tablet' })
+            $lblTargetKind.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 0)
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(235, 247, 235)
+        }
+        'warn' {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'Choose' })
+            $lblTargetKind.ForeColor = [System.Drawing.Color]::FromArgb(180, 90, 0)
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(255, 245, 230)
+        }
+        default {
+            $lblTargetKind.Text = $(if ($Text) { $Text } else { 'None' })
+            $lblTargetKind.ForeColor = 'DimGray'
+            $pnlTargetBadge.BackColor = [System.Drawing.Color]::FromArgb(242, 242, 242)
+        }
+    }
+    if ($TipText) {
+        $tip.SetToolTip($pnlTargetBadge, $TipText)
+        $tip.SetToolTip($picTarget, $TipText)
+        $tip.SetToolTip($lblTargetKind, $TipText)
+    }
+}
+
 function Set-PinnedCollector {
     param([string]$Serial)
     $s = ([string]$Serial).Trim()
+    # Never persist a cloud ('connect') target as the pinned collector in the registry:
+    # plugging in a real data collector must always take priority over cloud by default.
+    if ($s) {
+        $c = Get-CollectorBySerial $s
+        if ($c -and [string]$c.type -eq 'connect') { return }
+    }
     if ($s -eq [string]$script:PinnedSerial) { return }
     $script:PinnedSerial = $s
     Set-Pref 'PinnedCollector' $s
 }
 
 # The heart of it: work out which collector is plugged in and lock to it. An
-# unrecognised serial is never matched to an existing collector.
+# unrecognised serial is never matched to an existing collector. Real plugged-in
+# collectors always take priority over always-present cloud ('connect') targets
+# unless the user explicitly switched to cloud via Detect in this session.
 function Update-DetectedCollector {
     param([bool]$Announce = $false)
     if ($script:IsSyncing) { return }
@@ -5849,44 +6072,79 @@ function Update-DetectedCollector {
     if (-not $cc) {
         $lblCollector.Text = 'Could not query connected devices.'
         $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(160,0,0)
+        Set-TargetBadge 'warn' 'Error' 'Could not query connected devices.'
         Load-CollectorToUi $null
         return
     }
     $known = @($cc.Known); $unknown = @($cc.Unknown)
+    $physical = @($known | Where-Object { [string]$_.Collector.type -ne 'connect' })
+    $cloud    = @($known | Where-Object { [string]$_.Collector.type -eq 'connect' })
 
-    if ($known.Count -eq 0 -and $unknown.Count -eq 0) {
+    if ($physical.Count -eq 0 -and $cloud.Count -eq 0 -and $unknown.Count -eq 0) {
         Set-PinnedCollector ''
         $lblCollector.Text = 'No collector connected.  Plug one in over USB (File transfer / MTP), or insert a USB stick target.'
         $lblCollector.ForeColor = 'DimGray'
+        Set-TargetBadge 'none' 'None' 'No collector connected.'
         Load-CollectorToUi $null
         return
     }
-    if ($known.Count -eq 0 -and $unknown.Count -gt 0) {
-        Set-PinnedCollector ''
+    if ($physical.Count -eq 0 -and $unknown.Count -gt 0 -and -not $script:ConnectOverrideSerial) {
         $s = ($unknown | ForEach-Object { "$($_.Name) ($($_.Serial))" }) -join ', '
         $lblCollector.Text = "Unrecognised: $s  -  press Detect to set it up."
         $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(180,90,0)
+        Set-TargetBadge 'warn' 'New' "Unrecognised device plugged in: $s"
         Load-CollectorToUi $null
         return
     }
-    $pick = $known[0]
+
+    $pick = $null
     $also = ''
-    if ($known.Count -gt 1) {
-        # A controller and the USB stick are routinely plugged in together, so
-        # "several connected" is normal, not an error. Detect asks which one and
-        # pins it; honour that pin here or the 4-second poll would throw the answer
-        # away moments later and leave Sync greyed out with no way to un-grey it.
-        $pinned = @($known | Where-Object { [string]$_.Collector.serial -eq [string]$script:PinnedSerial })
-        if ($pinned.Count -eq 0) {
-            $lblCollector.Text = "$($known.Count) collectors connected - press Detect to choose."
+    $cloudFallbackNote = ''
+
+    # Honour an explicit in-session cloud selection via Detect, if that cloud target exists.
+    if ($script:ConnectOverrideSerial) {
+        $ov = @($cloud | Where-Object { [string]$_.Collector.serial -eq [string]$script:ConnectOverrideSerial })
+        if ($ov.Count -gt 0) {
+            $pick = $ov[0]
+            if ($known.Count -gt 1) { $also = "   ($($known.Count) available - Detect to switch)" }
+        }
+        else { $script:ConnectOverrideSerial = '' }
+    }
+
+    if (-not $pick) {
+        if ($physical.Count -eq 1) {
+            $pick = $physical[0]
+            Set-PinnedCollector ([string]$pick.Collector.serial)
+            if ($known.Count -gt 1) { $also = "   ($($known.Count) available - Detect to switch)" }
+        }
+        elseif ($physical.Count -gt 1) {
+            # Multiple physical collectors (e.g. TSC5 + USB stick): honour the saved pin
+            # among physical collectors only; never fall back to cloud.
+            $pinned = @($physical | Where-Object { [string]$_.Collector.serial -eq [string]$script:PinnedSerial })
+            if ($pinned.Count -eq 0) {
+                $lblCollector.Text = "$($physical.Count) collectors connected - press Detect to choose."
+                $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(180,90,0)
+                Set-TargetBadge 'warn' 'Choose' "$($physical.Count) physical collectors plugged in. Press Detect to choose."
+                Load-CollectorToUi $null
+                return
+            }
+            $pick = $pinned[0]
+            Set-PinnedCollector ([string]$pick.Collector.serial)
+            $also = "   ($($known.Count) available - Detect to switch)"
+        }
+        elseif ($cloud.Count -eq 1) {
+            $pick = $cloud[0]
+            $cloudFallbackNote = '  (no USB collector plugged in)'
+        }
+        elseif ($cloud.Count -gt 1) {
+            $lblCollector.Text = "$($cloud.Count) cloud targets configured - press Detect to choose."
             $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(180,90,0)
+            Set-TargetBadge 'warn' 'Choose' 'Multiple cloud targets configured. Press Detect to choose.'
             Load-CollectorToUi $null
             return
         }
-        $pick = $pinned[0]
-        $also = "   ($($known.Count) connected - Detect to switch)"
     }
-    Set-PinnedCollector ([string]$pick.Collector.serial)
+
     Load-CollectorToUi $pick.Collector
     $lbl = Get-CollectorLabel $pick.Collector
     $entries = @(@((Load-SyncState).entries) | Where-Object { [string]$_.deviceId -eq [string]$pick.Collector.serial })
@@ -5895,8 +6153,24 @@ function Update-DetectedCollector {
         $t = Parse-Utc ([string](@($entries | Sort-Object lastSyncUtc -Descending))[0].lastSyncUtc)
         if ($t) { $when = 'last synced ' + (Format-Local $t) }
     }
-    $lblCollector.Text = "$lbl  -  $when$also"
-    $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(0,110,0)
+    $lblCollector.Text = "$lbl$cloudFallbackNote  -  $when$also"
+    $ctype = [string]$pick.Collector.type
+    if ($ctype -eq 'connect') {
+        $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(0, 99, 163)
+        Set-TargetBadge 'connect' 'Cloud' "Target: $lbl (Trimble Connect cloud)"
+    }
+    elseif (Test-VolumeCollector $pick.Collector) {
+        $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(0, 107, 118)
+        Set-TargetBadge 'usb' 'USB Stick' "Target: $lbl (USB stick)"
+    }
+    elseif ($ctype -eq 'folder') {
+        $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 0)
+        Set-TargetBadge 'tablet' 'Tablet' "Target: $lbl (local folder)"
+    }
+    else {
+        $lblCollector.ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 0)
+        Set-TargetBadge 'mtp' 'Collector' "Target: $lbl (USB / MTP data collector)"
+    }
     if ($Announce) { Write-Log "Collector detected: $lbl ($when)." }
 }
 
@@ -5921,6 +6195,15 @@ function Update-ActionButtons {
     $ready = (-not $script:IsSyncing) -and ($null -ne $script:CurrentCollector)
     $btnCheck.Enabled = $ready
     $btnSync.Enabled  = $ready -and (Test-SyncAllowed)
+    if ($null -ne $script:CurrentCollector) {
+        $nm = [string]$script:CurrentCollector.name
+        if (-not $nm) { $nm = [string]$script:CurrentCollector.model }
+        if ($nm.Length -gt 16) { $nm = $nm.Substring(0, 15) + '...' }
+        $btnSync.Text = "Sync $nm"
+    }
+    else {
+        $btnSync.Text = 'Sync this collector'
+    }
     # Tidy is not behind the Check gate: it does its own comparison and shows the
     # whole list before it touches anything, so a stale plan cannot reach it.
     # Cloud / push-only targets hold designs, not field jobs, so Tidy does not apply.
@@ -5931,6 +6214,9 @@ function Update-ActionButtons {
         $tip.SetToolTip($btnSync, 'Press Check first. It reports exactly what both legs would do -' + [Environment]::NewLine +
             'including anything the design leg would DELETE - and writes nothing.' + [Environment]::NewLine +
             'Tick Advanced to sync without checking.')
+    }
+    elseif ($null -ne $script:CurrentCollector -and [string]$script:CurrentCollector.type -eq 'connect') {
+        $tip.SetToolTip($btnSync, 'Push design files to Trimble Connect (cloud).')
     }
     else {
         $tip.SetToolTip($btnSync, 'Run both legs: push design files out, pull field data back.')
@@ -6041,7 +6327,7 @@ function Invoke-CollectorAction {
     catch {
         $lblStatus.Text = 'Error: ' + $_.Exception.Message
         Write-Log ('ERROR: ' + $_.Exception.Message) 'ERROR'
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Sync failed', 'OK', 'Error') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Sync failed', 'OK', 'Error') | Out-Null
     }
     finally {
         Set-Busy $false
@@ -6064,8 +6350,11 @@ function Set-AdvancedMode {
     foreach ($c in @($btnProjNew,$btnProjRename,$btnProjDelete,$btnSave,$btnNameDev,$grpProj,$grpColl)) {
         $c.Visible = $On
     }
-    # With Rename hidden, Detect slides into its slot so the row stays flush right.
+    # With Rename hidden, Detect slides into its slot so the row stays flush right,
+    # and the target badge rides along immediately to the left of Detect.
     if ($On) { $btnDetect.Left = $btnNameDev.Left - 90 } else { $btnDetect.Left = $btnNameDev.Left }
+    $pnlTargetBadge.Left = $btnDetect.Left - $pnlTargetBadge.Width - 8
+    $lblCollector.Width  = [Math]::Max(120, $pnlTargetBadge.Left - $lblCollector.Left - 8)
 
     $wantCollapsed = (-not $On)
     if ($wantCollapsed -ne $script:AdvCollapsed) {
@@ -6180,7 +6469,7 @@ $btnDetect.Add_Click({
         $cc = Get-ConnectedCollectors
         $all = @($cc.All)
         if ($all.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
+            [System.Windows.Forms.MessageBox]::Show($form,
                 "No collectors found.`r`n`r`nFor a controller: connect it over USB, unlock it, and set USB mode to File transfer (MTP).`r`nFor a USB stick: insert it and make sure Windows has given it a drive letter.",
                 'Detect', 'OK', 'Information') | Out-Null
             Update-DetectedCollector $false
@@ -6195,8 +6484,16 @@ $btnDetect.Add_Click({
         $existing = Get-CollectorBySerial $pick.Serial
         if ($existing) {
             # Pin before refreshing: Update-DetectedCollector re-picks from the pin,
-            # so without this it would immediately undo the choice just made.
-            Set-PinnedCollector ([string]$existing.serial)
+            # so without this it would immediately undo the choice just made. A cloud
+            # target uses the session-only override so it never becomes a permanent
+            # registry default over a plugged-in collector.
+            if ([string]$existing.type -eq 'connect') {
+                $script:ConnectOverrideSerial = [string]$existing.serial
+            }
+            else {
+                $script:ConnectOverrideSerial = ''
+                Set-PinnedCollector ([string]$existing.serial)
+            }
             Load-CollectorToUi $existing
             Update-DetectedCollector $true
             return
@@ -6204,7 +6501,7 @@ $btnDetect.Add_Click({
         # Unknown serial: set it up deliberately, never inherit another collector's config.
         if ([string]$pick['Kind'] -eq 'folder') {
             $mount = ([string]$pick.Root).TrimEnd('\')
-            $r = [System.Windows.Forms.MessageBox]::Show(
+            $r = [System.Windows.Forms.MessageBox]::Show($form,
                 ("This USB stick is not set up yet.`r`n`r`nVolume: $($pick.Name)  ($mount)`r`nSerial: $(Get-VolumeSerial $pick.Serial)`r`n`r`n" +
                  "It will be treated as a collector: design files pushed onto it, exports pulled off it.`r`n" +
                  "The tool locks to the volume serial, not the drive letter, so it still works if Windows mounts it elsewhere.`r`n`r`nAdd it now?"),
@@ -6214,7 +6511,7 @@ $btnDetect.Add_Click({
                     -Message "Short name (used as the export filename prefix, e.g. USB-01):" -Default ([string]$pick.Name)
         }
         else {
-            $r = [System.Windows.Forms.MessageBox]::Show(
+            $r = [System.Windows.Forms.MessageBox]::Show($form,
                 "This collector is not set up yet.`r`n`r`nModel:  $($pick.Name)`r`nSerial: $($pick.Serial)`r`n`r`nAdd it now?",
                 'New collector', 'YesNo', 'Question')
             if ($r -ne 'Yes') { return }
@@ -6225,12 +6522,13 @@ $btnDetect.Add_Click({
         $c = Register-Collector $pick $nm
         try { Save-Config } catch {}
         Write-Log "Registered collector '$nm' (serial $($pick.Serial))."
+        $script:ConnectOverrideSerial = ''
         Set-PinnedCollector ([string]$c.serial)
         Load-CollectorToUi $c
         Update-DetectedCollector $true
     }
     catch {
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Detect', 'OK', 'Error') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Detect', 'OK', 'Error') | Out-Null
     }
     finally { $lblStatus.Text = 'Ready.' }
 })
@@ -6255,14 +6553,14 @@ $btnSave.Add_Click({
         $lblStatus.Text = 'Saved to config.json.'
         Write-Log 'Settings saved.'
     }
-    catch { [System.Windows.Forms.MessageBox]::Show("Could not save config.json:`r`n$($_.Exception.Message)", 'Save', 'OK', 'Error') | Out-Null }
+    catch { [System.Windows.Forms.MessageBox]::Show($form, "Could not save config.json:`r`n$($_.Exception.Message)", 'Save', 'OK', 'Error') | Out-Null }
 })
 
 $btnProjNew.Add_Click({
     $name = Prompt-Text -Title 'New project' -Message 'Name for the new project:' -Default 'New project'
     if (-not $name) { return }
     if (@($script:Config.projects) | Where-Object { $_.name -eq $name }) {
-        [System.Windows.Forms.MessageBox]::Show('A project with that name already exists.', 'New project', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, 'A project with that name already exists.', 'New project', 'OK', 'Warning') | Out-Null
         return
     }
     Commit-UiToProject
@@ -6275,7 +6573,7 @@ $btnProjRename.Add_Click({
     $name = Prompt-Text -Title 'Rename project' -Message 'New name:' -Default $script:CurrentProject.name
     if (-not $name) { return }
     if (@($script:Config.projects) | Where-Object { $_.name -eq $name -and $_ -ne $script:CurrentProject }) {
-        [System.Windows.Forms.MessageBox]::Show('A project with that name already exists.', 'Rename', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, 'A project with that name already exists.', 'Rename', 'OK', 'Warning') | Out-Null
         return
     }
     Commit-UiToProject
@@ -6286,10 +6584,10 @@ $btnProjRename.Add_Click({
 $btnProjDelete.Add_Click({
     if (-not $script:CurrentProject) { return }
     if (@($script:Config.projects).Count -le 1) {
-        [System.Windows.Forms.MessageBox]::Show('Keep at least one project.', 'Delete', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, 'Keep at least one project.', 'Delete', 'OK', 'Warning') | Out-Null
         return
     }
-    $r = [System.Windows.Forms.MessageBox]::Show("Delete project '$($script:CurrentProject.name)'?", 'Delete', 'YesNo', 'Question')
+    $r = [System.Windows.Forms.MessageBox]::Show($form, "Delete project '$($script:CurrentProject.name)'?", 'Delete', 'YesNo', 'Question')
     if ($r -ne 'Yes') { return }
     $script:Config.projects = @(@($script:Config.projects) | Where-Object { $_ -ne $script:CurrentProject })
     Refresh-ProjectList
@@ -6326,7 +6624,7 @@ $btnResetDefaults.Add_Click({
            "Mirror:         $mirror`r`n`r`n" +
            "Anything set just for this collector is dropped. Other collectors, the " +
            "defaults themselves and the project paths are all left alone."
-    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Reset to defaults', 'YesNo', 'Question') -ne 'Yes') { return }
+    if ([System.Windows.Forms.MessageBox]::Show($form, $msg, 'Reset to defaults', 'YesNo', 'Question') -ne 'Yes') { return }
     Apply-SettingsToUi $d
     Commit-UiToCollector
     try {
@@ -6334,7 +6632,7 @@ $btnResetDefaults.Add_Click({
         $lblStatus.Text = 'Reset to defaults.'
         Write-Log "Reset $(Get-CollectorLabel $script:CurrentCollector) to the defaults."
     }
-    catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Reset to defaults', 'OK', 'Error') | Out-Null }
+    catch { [System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Reset to defaults', 'OK', 'Error') | Out-Null }
     Update-DefaultsIndicator
 })
 
@@ -6384,7 +6682,7 @@ function Invoke-TidyAction {
         if ($go.Count -eq 0) {
             $lblStatus.Text = "Nothing to tidy - all $($plan.Units.Count) item(s) on $label are being kept."
             if (-not $AfterSync) {
-                [System.Windows.Forms.MessageBox]::Show(
+                [System.Windows.Forms.MessageBox]::Show($form,
                     ("Nothing to remove.`r`n`r`nAll $($plan.Units.Count) item(s) on $label are being kept - either the " +
                      "date in the name is inside the last $days day(s), there is no date in the name, or it is not " +
                      "confirmed in OneDrive yet. The Log tab lists each one with its reason."),
@@ -6422,7 +6720,8 @@ function Invoke-TidyAction {
         $lines += ''
         $lines += "Proof read from: $($plan.ProofLabel)."
         $lines += 'This cannot be undone on the collector.'
-        $answer = [System.Windows.Forms.MessageBox]::Show(($lines -join "`r`n"), 'Tidy', 'YesNo', 'Warning', 'Button2')
+        try { $form.Activate() } catch {}
+        $answer = [System.Windows.Forms.MessageBox]::Show($form, ($lines -join "`r`n"), 'Tidy', 'YesNo', 'Warning', 'Button2')
         if ($answer -ne 'Yes') { $lblStatus.Text = 'Tidy cancelled - nothing removed.'; Write-Log 'Tidy cancelled by user.' 'INFO'; return }
 
         $res = Invoke-TidyCleanup $ctx $plan $onLog
@@ -6434,7 +6733,7 @@ function Invoke-TidyAction {
     catch {
         $lblStatus.Text = 'Tidy failed: ' + $_.Exception.Message
         Write-Log ('TIDY FAILED: ' + $_.Exception.Message) 'ERROR'
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Tidy', 'OK', 'Error') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Tidy', 'OK', 'Error') | Out-Null
     }
     finally {
         Set-Busy $false
@@ -6473,19 +6772,33 @@ $dateTimer.Start()
 $devTimer = New-Object System.Windows.Forms.Timer
 $devTimer.Interval = 4000
 $devTimer.Add_Tick({
-    if ($script:IsSyncing) { return }
+    if ($script:IsSyncing -or $script:PollingDevices) { return }
+    $script:PollingDevices = $true
     try {
         # Volumes count too, or inserting a USB target would go unnoticed until the
         # next restart -- Get-ConnectedCollectors offers both kinds, so both are polled.
         $sig = ((@(@(Get-MtpDevices) + @(Get-VolumeDevices)) | ForEach-Object { $_.Serial }) -join '|')
         if ($sig -ne $script:LastSeenSerials) {
             $script:LastSeenSerials = $sig
+            # Physical devices changed: clear any manual cloud override so a newly
+            # plugged-in collector takes priority automatically.
+            $script:ConnectOverrideSerial = ''
             Update-DetectedCollector $true
         }
     }
     catch {}
+    finally { $script:PollingDevices = $false }
 })
 $devTimer.Start()
+
+$form.Add_FormClosing({
+    # Closing the window mid-sync or during a Connect sign-in wait must cancel the
+    # active loop immediately instead of leaving a hidden background powershell.exe
+    # holding the single-instance lock.
+    $script:CancelRequested = $true
+    try { $devTimer.Stop() } catch {}
+    try { $dateTimer.Stop() } catch {}
+})
 
 # S: (and anything else in driveMap) is a subst, so it does not survive a logout.
 # Put it back before the first project loads: every path in config.json depends
@@ -6497,7 +6810,7 @@ Refresh-ProjectList -SelectName $startProject
 Write-Log 'Sync Data Collector ready.'
 if ($env:SDC_UPDATED) { Write-Log $env:SDC_UPDATED }
 foreach ($n in @($script:UpdateNotes)) { Write-Log $n 'WARN' }
-try { $script:LastSeenSerials = ((@(Get-MtpDevices) | ForEach-Object { $_.Serial }) -join '|') } catch {}
+try { $script:LastSeenSerials = ((@(@(Get-MtpDevices) + @(Get-VolumeDevices)) | ForEach-Object { $_.Serial }) -join '|') } catch {}
 Update-DetectedCollector $true
 # Now that every control is placed and anchored, widen the window to fit the
 # compare grid. Doing it here rather than at construction means the anchors

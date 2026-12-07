@@ -438,9 +438,13 @@ write-protected logs a warning rather than failing the run — design files matt
 > **Check** before the first **Sync** — it lists every file it would delete.
 
 A Trimble Connect project can be a collector too (`type: "connect"`), so designs reach crews
-who pick them up from the cloud instead of a cable. It shows up as `<name> [Cloud]` and is
-always "connected" — there is nothing to plug in. Uploads go straight to Connect's storage
-(files up to 5 GB), with the same size check after upload as the other targets.
+who pick them up from the cloud instead of a cable. It shows up as `<name> [Cloud]` with a
+blue **Cloud** badge beside **Detect** (and a blue banner), and is always available — there is
+nothing to plug in. **Plugged-in collectors always take priority over Connect by default:**
+as soon as a controller or USB stick is connected, the app locks onto it automatically rather
+than staying on Connect. Use **Detect** whenever you want to switch to Connect while a physical
+collector is plugged in. Uploads go straight to Connect's storage (files up to 5 GB), with the
+same size check after upload as the other targets.
 
 **Sign-in.** The first sync opens a browser for a normal Trimble ID sign-in (OAuth 2.0 with
 PKCE — no client secret is stored anywhere). The session is kept **encrypted for the current
