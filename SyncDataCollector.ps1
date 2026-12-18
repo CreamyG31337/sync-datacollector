@@ -4092,6 +4092,39 @@ function Register-Collector {
 # --------------------------------------------------------------------------
 # Sync engine
 # --------------------------------------------------------------------------
+function Convert-PulledJobsToJxl {
+    param(
+        [string[]]$JobPaths,
+        [scriptblock]$OnLog
+    )
+    $jobs = @($JobPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    if ($jobs.Count -eq 0) { return }
+
+    $py = 'C:\Projects\.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $py)) {
+        if ($OnLog) { & $OnLog "job->jxl skipped: $py not found" 'WARN' }
+        return
+    }
+    try {
+        $argsList = @('-m', 'jobkit', 'job2jxl') + $jobs + @('--csv', '--overwrite')
+        $out = & $py @argsList 2>&1
+        $rc = $LASTEXITCODE
+        foreach ($line in @($out)) {
+            $s = "$line".Trim()
+            if ($s -and $OnLog) {
+                $lvl = if ($rc -ne 0) { 'WARN' } else { 'INFO' }
+                & $OnLog "job->jxl: $s" $lvl
+            }
+        }
+        if ($rc -ne 0 -and $OnLog) {
+            & $OnLog "job->jxl exited with code $rc (pulled .job files were still saved)" 'WARN'
+        }
+    }
+    catch {
+        if ($OnLog) { & $OnLog "job->jxl skipped: $($_.Exception.Message)" 'WARN' }
+    }
+}
+
 function Invoke-Sync {
     param(
         [pscustomobject]$Profile,
@@ -4463,6 +4496,7 @@ function Invoke-Sync {
         }
 
         $copied = 0; $skipped = 0; $failed = 0
+        $pulledJobs = New-Object System.Collections.Generic.List[string]
         $datedByName = 0; $datedByStamp = 0
         $outOfDate = New-Object System.Collections.ArrayList
         # Every compared file, in-sync ones included, so the compare view can show
@@ -4599,6 +4633,9 @@ function Invoke-Sync {
                     $planRow.DstLength = [long]$rec.Length
                     $planRow.DstMtime  = $rec.MtimeUtc
                     & $OnLog ("COPIED  ($reason)  $destRel") 'COPY'
+                    if ($direction -eq 'pull' -and [System.IO.Path]::GetExtension($dest) -ieq '.job') {
+                        [void]$pulledJobs.Add($dest)
+                    }
                 }
                 else {
                     $skipped++
@@ -4624,6 +4661,9 @@ function Invoke-Sync {
         # the file, so a high fallback count is worth someone's attention.
         if ($perFileDate -and ($datedByName + $datedByStamp) -gt 0) {
             & $OnLog ("Filed by date: $datedByName from the julian in the filename, $datedByStamp from the file timestamp.") 'INFO'
+        }
+        if (-not $CheckOnly -and $direction -eq 'pull' -and $pulledJobs.Count -gt 0) {
+            Convert-PulledJobsToJxl -JobPaths $pulledJobs.ToArray() -OnLog $OnLog
         }
 
         # ---- Prune: remove what the source does not account for -------------
